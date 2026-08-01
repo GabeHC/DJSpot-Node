@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+desktop.ini
+
+# VSCode
+.vscode/
+
+# Temporary
+*.log
+*.bak
+*.swp
+
+# SSH
+*.pem
+*.key
+id_*
