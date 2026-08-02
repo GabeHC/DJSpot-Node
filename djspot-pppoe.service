@@ -1,0 +1,16 @@
+[Unit]
+Description=DJSpot PPPoE Connection
+Before=asl.service asterisk.service hamvoip.service allstar.service
+Wants=network-online.target
+After=network.target network-online.target
+
+[Service]
+# pon launches pppd, which daemonizes and detaches from the controlling process.
+# Use Type=forking so systemd tracks the background PPPoE process rather than
+# treating the startup step as a one-shot task.
+Type=forking
+ExecStart=/usr/bin/pon djspot
+ExecStop=/usr/bin/poff
+
+[Install]
+WantedBy=multi-user.target
