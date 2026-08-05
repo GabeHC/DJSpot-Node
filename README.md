@@ -34,13 +34,65 @@ DJSpot Node is designed around several core principles:
 - Portable node friendly
 
 ---
+## Installation
 
+Clone the repository:
+
+```bash
+cd ~
+git clone https://github.com/GabeHC/DJSpot-Node.git
+cd DJSpot-Node
+```
+
+Edit the example configuration:
+
+```bash
+nano examples/djspot-setup.conf
+```
+
+Set at least:
+
+```text
+ENABLE_PPPOE=yes
+PPPOE_USERNAME="your-username"
+PPPOE_PASSWORD="your-password"
+
+# Optional
+PPPOE_INTERFACE=eth0|wlan0
+PPPOE_DEFAULT_ROUTE=yes
+```
+
+Install:
+
+```bash
+chmod +x install.sh
+sudo ./install.sh
+```
+
+Start PPPoE immediately (or reboot):
+
+```bash
+sudo systemctl start djspot-pppoe
+```
+
+Verify:
+
+```bash
+ip addr show ppp0
+ip route
+curl ifconfig.me
+```
+
+If `PPPOE_DEFAULT_ROUTE=yes` is enabled, the default route should automatically switch to `ppp0`.
+
+---
 ## Current Features
 
 - Automatic platform detection
 - Ethernet support
 - Wi-Fi support
 - Optional PPPoE over Ethernet or Wi-Fi
+- Automatic public route switching
 - Cloudflare DDNS integration
 - Automatic routing
 - Safe LAN management preservation
@@ -84,6 +136,43 @@ It requires an Internet Service Provider that permits multiple simultaneous PPPo
 For example, Chunghwa Telecom (CHT HiNet) business fiber services in Taiwan can provide multiple dynamic public IPv4 addresses using separate PPPoE sessions.
 
 If your ISP allows only a single PPPoE session or provides only NAT/private addressing, this feature cannot be used.
+
+PPPoE has been validated on:
+
+- HamVoIP (Arch Linux ARM)
+- AllStarLink 3 (Debian 12)
+
+using Chunghwa Telecom (HiNet) multi-session PPPoE.
+
+---
+
+## PPPoE Configuration
+
+Configure PPPoE in your setup file, typically `/etc/djspot/djspot-setup.conf`.
+
+Required settings:
+
+- `ENABLE_PPPOE=yes`
+- `PPPOE_USERNAME="your-pppoe-username"`
+- `PPPOE_PASSWORD="your-pppoe-password"`
+
+Optional interface selection:
+
+- `PPPOE_INTERFACE=eth0|wlan0`
+- The value can be a single interface or a `|`-separated preference list.
+- If `PPPOE_INTERFACE` is set, DJSpot uses the first interface in the list that exists.
+- If `PPPOE_INTERFACE` is not set, DJSpot auto-detects and prefers Ethernet first, then Wi-Fi.
+
+Routing behavior:
+
+- `PPPOE_DEFAULT_ROUTE=yes` (default)
+- With the default, PPPoE automatically installs/replaces the default route to `ppp0` when connected.
+- Set `PPPOE_DEFAULT_ROUTE=no` to keep the existing default route.
+
+Service behavior:
+
+- DJSpot installs and enables a systemd service (`djspot-pppoe.service`) for PPPoE.
+- No `networkd-dispatcher` dependency is required.
 
 ---
 

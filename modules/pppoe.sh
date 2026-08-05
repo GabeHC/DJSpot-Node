@@ -8,48 +8,48 @@ pppoe_update_ppp_secret_file() {
     local username="$2"
     local password="$3"
     local tmpfile
+    local updated=0
+    local line
+    local main
+    local inline_comment
+    local leading
+    local field2
+    local field4
 
     tmpfile=$(mktemp -p "${DJSPOT_TMPDIR:-/tmp}")
-    awk -v user="$username" -v pass="$password" '
-        BEGIN { updated = 0 }
 
-        # Preserve comment lines intact.
-        /^[[:space:]]*#/ { print; next }
+    # Parse the secrets file in bash so this works on mawk-based systems too.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*# ]]; then
+            printf '%s\n' "$line" >> "$tmpfile"
+            continue
+        fi
 
-        orig = $0
-        line = $0
-        comment = ""
+        main="$line"
+        inline_comment=""
 
-        # Separate inline comment from the actual secrets record.
-        if (match(line, /[[:space:]]+#.*/)) {
-            comment = substr(line, RSTART)
-            line = substr(line, 1, RSTART - 1)
-        }
+        if [[ "$main" =~ ^(.*[^[:space:]])([[:space:]]+#.*)$ ]]; then
+            main="${BASH_REMATCH[1]}"
+            inline_comment="${BASH_REMATCH[2]}"
+        fi
 
-        prefix = ""
-        if (match(line, /^[[:space:]]*/)) {
-            prefix = substr(line, 1, RLENGTH)
-            line = substr(line, RLENGTH + 1)
-        }
+        if [[ $updated -eq 0 && "$main" =~ ^([[:space:]]*)\"([^\"]+)\"[[:space:]]+([^[:space:]]+)[[:space:]]+\"([^\"]*)\"[[:space:]]+([^[:space:]]+)[[:space:]]*$ ]]; then
+            if [[ "${BASH_REMATCH[2]}" == "$username" ]]; then
+                leading="${BASH_REMATCH[1]}"
+                field2="${BASH_REMATCH[3]}"
+                field4="${BASH_REMATCH[5]}"
+                printf '%s"%s" %s "%s" %s%s\n' "$leading" "$username" "$field2" "$password" "$field4" "$inline_comment" >> "$tmpfile"
+                updated=1
+                continue
+            fi
+        fi
 
-        # Update only the first matching username entry.
-        if (updated == 0 && match(line, /^"([^"]+)"[[:space:]]+([^[:space:]]+)[[:space:]]+"([^"]+)"[[:space:]]+([^[:space:]]+)/, m)) {
-            if (m[1] == user) {
-                printf("%s\"%s\" %s \"%s\" %s%s\n", prefix, m[1], m[2], pass, m[4], comment)
-                updated = 1
-                next
-            }
-        }
+        printf '%s\n' "$line" >> "$tmpfile"
+    done < "$file"
 
-        print orig
-        next
-
-        END {
-            if (updated != 1) {
-                printf("\"%s\" * \"%s\" *\n", user, pass)
-            }
-        }
-    ' "$file" > "$tmpfile"
+    if [[ $updated -ne 1 ]]; then
+        printf '"%s" * "%s" *\n' "$username" "$password" >> "$tmpfile"
+    fi
 
     if [[ -f "$file" ]] && cmp -s "$tmpfile" "$file"; then
         rm -f "$tmpfile"
@@ -87,6 +87,12 @@ pppoe_install() {
     local pppoe_chap_secrets_file=""
     local pppoe_pap_secrets_file=""
     local pppoe_default_route=""
+    local pppoe_service_name=""
+    local pppoe_systemd_template_file=""
+    local pppoe_pon=""
+    local pppoe_poff=""
+    local pppoe_ip=""
+    local pppoe_shell=""
 
     set -a
     source "$config_file"
@@ -105,12 +111,13 @@ pppoe_install() {
     pppoe_poff="${PPPOE_POFF_PATH:-$(command -v poff 2>/dev/null || command -v /usr/bin/poff 2>/dev/null || command -v /usr/sbin/poff 2>/dev/null || true)}"
     pppoe_ip="${PPPOE_IP_PATH:-$(command -v ip 2>/dev/null || command -v /usr/bin/ip 2>/dev/null || command -v /usr/sbin/ip 2>/dev/null || true)}"
     pppoe_shell="${PPPOE_SHELL_PATH:-$(command -v bash 2>/dev/null || command -v sh 2>/dev/null || true)}"
-    # Do not install a PPPoE default route by default.
-    # This preserves LAN/Wi-Fi management access and avoids interrupting active local connections.
-    pppoe_default_route="${PPPOE_DEFAULT_ROUTE:-no}"
+    # Default to routing through ppp0 when PPPoE comes up.
+    pppoe_default_route="${PPPOE_DEFAULT_ROUTE:-yes}"
     template_file="${PPPOE_TEMPLATE_FILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/templates/pppoe-peer.conf}"
     pppoe_systemd_dir="${PPPOE_SYSTEMD_DIR:-/etc/systemd/system}"
     pppoe_systemd_unit_file="${PPPOE_SYSTEMD_UNIT_FILE:-$pppoe_systemd_dir/djspot-pppoe.service}"
+    pppoe_systemd_template_file="${PPPOE_SYSTEMD_TEMPLATE_FILE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/templates/djspot-pppoe.service}"
+    pppoe_service_name="$(basename "$pppoe_systemd_unit_file")"
 
     if [[ "$enable_pppoe" != "yes" ]]; then
         info "PPPoE disabled in config; skipping"
@@ -122,35 +129,48 @@ pppoe_install() {
         return 1
     fi
 
-    if [[ -z "$pppoe_interface" ]]; then
-        # Prefer the interface carrying the default route.
-        if command -v ip >/dev/null 2>&1; then
-            pppoe_interface=$(ip route show default 2>/dev/null | awk '/^default/ {for (i=1; i<=NF; i++) if ($i == "dev") print $(i+1)}' | head -n 1)
-            if [[ -z "$pppoe_interface" ]]; then
-                pppoe_interface=$(ip route get 8.8.8.8 2>/dev/null | awk '/dev/ {for (i=1; i<=NF; i++) if ($i == "dev") print $(i+1)}' | head -n 1)
+    if [[ -n "$pppoe_interface" ]]; then
+        local candidates=()
+        local candidate=""
+        IFS='|' read -r -a candidates <<< "$pppoe_interface"
+        pppoe_interface=""
+        for candidate in "${candidates[@]}"; do
+            candidate="${candidate//[[:space:]]/}"
+            [[ -z "$candidate" ]] && continue
+            if [[ -d "/sys/class/net/$candidate" ]]; then
+                pppoe_interface="$candidate"
+                break
             fi
+        done
+
+        if [[ -z "$pppoe_interface" ]]; then
+            error "None of the interfaces in PPPOE_INTERFACE are present"
+            return 1
         fi
 
-        # Fallback to first Ethernet device.
-        if [[ -z "$pppoe_interface" && -d /sys/class/net ]]; then
-            for iface in /sys/class/net/*; do
-                iface=$(basename "$iface")
-                [[ "$iface" == lo ]] && continue
+        info "Using configured PPPoE interface: $pppoe_interface"
+    else
+        # Auto-detect with explicit preference: Ethernet first, then Wi-Fi.
+        local iface=""
+        local iface_path=""
+        if [[ -d /sys/class/net ]]; then
+            for iface_path in /sys/class/net/*; do
+                iface=$(basename "$iface_path")
+                [[ "$iface" == "lo" ]] && continue
                 if [[ -d "/sys/class/net/$iface/wireless" ]]; then
                     continue
                 fi
-                if [[ -f "/sys/class/net/$iface/type" && $(cat "/sys/class/net/$iface/type") -eq 1 ]]; then
+                if [[ -f "/sys/class/net/$iface/type" ]] && [[ "$(cat "/sys/class/net/$iface/type")" == "1" ]]; then
                     pppoe_interface="$iface"
                     break
                 fi
             done
         fi
 
-        # Then fallback to first Wi-Fi device.
         if [[ -z "$pppoe_interface" && -d /sys/class/net ]]; then
-            for iface in /sys/class/net/*; do
-                iface=$(basename "$iface")
-                [[ "$iface" == lo ]] && continue
+            for iface_path in /sys/class/net/*; do
+                iface=$(basename "$iface_path")
+                [[ "$iface" == "lo" ]] && continue
                 if [[ -d "/sys/class/net/$iface/wireless" ]]; then
                     pppoe_interface="$iface"
                     break
@@ -261,9 +281,9 @@ pppoe_install() {
 
     local pppoe_default_route_line=""
     if [[ "$pppoe_default_route" == "yes" ]]; then
-        pppoe_default_route_line="defaultroute"
+        pppoe_default_route_line=$'defaultroute\nreplacedefaultroute'
     else
-        pppoe_default_route_line="# defaultroute disabled by default to preserve LAN/Wi-Fi management"
+        pppoe_default_route_line="# defaultroute/replacedefaultroute disabled"
     fi
 
     if [[ -f "$template_file" ]]; then
@@ -290,8 +310,8 @@ nic-$pppoe_interface
 user "$pppoe_username"
 persist
 noauth
-# Safe routing: keep existing LAN/Wi-Fi routes intact by default.
-# To allow PPPoE to become the default route, set PPPOE_DEFAULT_ROUTE=yes in the config.
+# Automatically switch default route to PPPoE when connected.
+# Set PPPOE_DEFAULT_ROUTE=no to keep the current default route.
 $pppoe_default_route_line
 usepeerdns
 EOF
@@ -379,8 +399,34 @@ EOF
     fi
 
     if command -v systemctl >/dev/null 2>&1; then
+        local unit_write_rc=0
+        local exec_stop_line=""
+
+        if [[ -n "$pppoe_poff" ]]; then
+            exec_stop_line="ExecStop=$pppoe_poff"
+        fi
+
         mkdir -p "$pppoe_systemd_dir"
-        if write_file_if_different "$pppoe_systemd_unit_file" <<EOF
+        if [[ -f "$pppoe_systemd_template_file" ]]; then
+            if write_file_if_different "$pppoe_systemd_unit_file" <<EOF
+$(sed \
+    -e "s|__PPPOE_PON__|$pppoe_pon|g" \
+    -e "s|__PPPOE_POFF__|${pppoe_poff:-/bin/true}|g" \
+    -e "s|__PPPOE_PEER_NAME__|$pppoe_peer_name|g" \
+    "$pppoe_systemd_template_file")
+EOF
+            then
+                install_mark_changed "PPPoE systemd unit"
+                unit_write_rc=0
+            elif [[ $? -eq 1 ]]; then
+                install_mark_unchanged "PPPoE systemd unit"
+                unit_write_rc=1
+            else
+                error "Failed to write PPPoE systemd unit"
+                return 1
+            fi
+        else
+            if write_file_if_different "$pppoe_systemd_unit_file" <<EOF
 [Unit]
 Description=DJSpot PPPoE Connection
 Before=asl.service asterisk.service hamvoip.service allstar.service
@@ -393,20 +439,29 @@ After=network.target network-online.target
 # treating the startup step as a one-shot task.
 Type=forking
 ExecStart=$pppoe_pon $pppoe_peer_name
-ExecStop=$pppoe_poff
+$exec_stop_line
 
 [Install]
 WantedBy=multi-user.target
 EOF
-        then
-            systemctl daemon-reload >/dev/null 2>&1 || true
-            install_mark_changed "PPPoE systemd unit"
-        else
-            install_mark_unchanged "PPPoE systemd unit"
+            then
+                install_mark_changed "PPPoE systemd unit"
+                unit_write_rc=0
+            elif [[ $? -eq 1 ]]; then
+                install_mark_unchanged "PPPoE systemd unit"
+                unit_write_rc=1
+            else
+                error "Failed to write PPPoE systemd unit"
+                return 1
+            fi
         fi
 
-        systemctl enable djspot-pppoe.service >/dev/null 2>&1 || true
-        info "Installed and enabled djspot-pppoe.service. Reboot or run 'systemctl start djspot-pppoe.service' to activate PPPoE."
+        if [[ $unit_write_rc -eq 0 ]]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+        fi
+
+        systemctl enable "$pppoe_service_name" >/dev/null 2>&1 || true
+        info "Installed and enabled $pppoe_service_name. Reboot or run 'systemctl start $pppoe_service_name' to activate PPPoE."
     fi
 
     info "PPPoE configuration written to $pppoe_output_file"
