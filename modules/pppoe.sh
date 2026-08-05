@@ -129,6 +129,84 @@ pppoe_install() {
         return 1
     fi
 
+    pppoe_extract_default_route_iface() {
+        local ip_cmd="$1"
+        local line=""
+        local token=""
+        local prev=""
+
+        [[ -z "$ip_cmd" || ! -x "$ip_cmd" ]] && return 1
+        line=$("$ip_cmd" route show default 2>/dev/null | head -n 1)
+        [[ -z "$line" ]] && return 1
+
+        for token in $line; do
+            if [[ "$prev" == "dev" ]]; then
+                [[ "$token" == "lo" ]] && return 1
+                printf '%s\n' "$token"
+                return 0
+            fi
+            prev="$token"
+        done
+
+        return 1
+    }
+
+    pppoe_iface_has_carrier() {
+        local iface="$1"
+        local carrier_file="/sys/class/net/$iface/carrier"
+        local operstate_file="/sys/class/net/$iface/operstate"
+        local state=""
+
+        if [[ -f "$carrier_file" ]]; then
+            [[ "$(cat "$carrier_file" 2>/dev/null)" == "1" ]]
+            return $?
+        fi
+
+        if [[ -f "$operstate_file" ]]; then
+            state=$(cat "$operstate_file" 2>/dev/null)
+            [[ "$state" == "up" || "$state" == "unknown" ]]
+            return $?
+        fi
+
+        return 1
+    }
+
+    pppoe_render_peer_template() {
+        local input_template="$1"
+        local output_file="$2"
+        local iface="$3"
+        local username="$4"
+        local route_line="$5"
+        local tmpfile=""
+        local line=""
+
+        tmpfile=$(mktemp -p "${DJSPOT_TMPDIR:-/tmp}") || return 2
+
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ "$line" == *"__PPPOE_DEFAULT_ROUTE__"* ]]; then
+                if [[ "$line" == "__PPPOE_DEFAULT_ROUTE__" ]]; then
+                    printf '%s\n' "$route_line" >> "$tmpfile"
+                else
+                    local replaced_line="$line"
+                    replaced_line="${replaced_line//__PPPOE_DEFAULT_ROUTE__/$route_line}"
+                    printf '%s\n' "$replaced_line" >> "$tmpfile"
+                fi
+            else
+                line="${line//__PPPOE_INTERFACE__/$iface}"
+                line="${line//__PPPOE_USERNAME__/$username}"
+                printf '%s\n' "$line" >> "$tmpfile"
+            fi
+        done < "$input_template"
+
+        if [[ -f "$output_file" ]] && cmp -s "$tmpfile" "$output_file"; then
+            rm -f "$tmpfile"
+            return 1
+        fi
+
+        mv "$tmpfile" "$output_file" || { rm -f "$tmpfile"; return 2; }
+        return 0
+    }
+
     if [[ -n "$pppoe_interface" ]]; then
         local candidates=()
         local candidate=""
@@ -150,28 +228,42 @@ pppoe_install() {
 
         info "Using configured PPPoE interface: $pppoe_interface"
     else
-        # Auto-detect with explicit preference: Ethernet first, then Wi-Fi.
+        # Auto-detect order:
+        # 1) Interface carrying current default route.
+        # 2) Ethernet interface with carrier.
+        # 3) Wi-Fi interface with carrier.
+        # 4) First available non-loopback interface.
         local iface=""
         local iface_path=""
+        local default_route_iface=""
+
+        default_route_iface="$(pppoe_extract_default_route_iface "$pppoe_ip" || true)"
+        if [[ -n "$default_route_iface" && -d "/sys/class/net/$default_route_iface" ]]; then
+            pppoe_interface="$default_route_iface"
+            info "Auto-detected PPPoE interface from default route: $pppoe_interface"
+        fi
+
         if [[ -d /sys/class/net ]]; then
-            for iface_path in /sys/class/net/*; do
-                iface=$(basename "$iface_path")
-                [[ "$iface" == "lo" ]] && continue
-                if [[ -d "/sys/class/net/$iface/wireless" ]]; then
-                    continue
+            if [[ -z "$pppoe_interface" ]]; then
+                for iface_path in /sys/class/net/*; do
+                    iface=$(basename "$iface_path")
+                    [[ "$iface" == "lo" ]] && continue
+                    if [[ -d "/sys/class/net/$iface/wireless" ]]; then
+                        continue
+                    fi
+                    if [[ -f "/sys/class/net/$iface/type" ]] && [[ "$(cat "/sys/class/net/$iface/type")" == "1" ]] && pppoe_iface_has_carrier "$iface"; then
+                        pppoe_interface="$iface"
+                        break
+                    fi
                 fi
-                if [[ -f "/sys/class/net/$iface/type" ]] && [[ "$(cat "/sys/class/net/$iface/type")" == "1" ]]; then
-                    pppoe_interface="$iface"
-                    break
-                fi
-            done
+            fi
         fi
 
         if [[ -z "$pppoe_interface" && -d /sys/class/net ]]; then
             for iface_path in /sys/class/net/*; do
                 iface=$(basename "$iface_path")
                 [[ "$iface" == "lo" ]] && continue
-                if [[ -d "/sys/class/net/$iface/wireless" ]]; then
+                if [[ -d "/sys/class/net/$iface/wireless" ]] && pppoe_iface_has_carrier "$iface"; then
                     pppoe_interface="$iface"
                     break
                 fi
@@ -179,8 +271,20 @@ pppoe_install() {
         fi
 
         if [[ -z "$pppoe_interface" ]]; then
+            if [[ -d /sys/class/net ]]; then
+                for iface_path in /sys/class/net/*; do
+                    iface=$(basename "$iface_path")
+                    [[ "$iface" == "lo" ]] && continue
+                    pppoe_interface="$iface"
+                    break
+                done
+            fi
+        fi
+
+        if [[ -z "$pppoe_interface" ]]; then
             pppoe_interface="eth0"
         fi
+
         info "Auto-detected PPPoE interface: $pppoe_interface"
     fi
 
@@ -287,13 +391,7 @@ pppoe_install() {
     fi
 
     if [[ -f "$template_file" ]]; then
-        if write_file_if_different "$pppoe_output_file" <<EOF
-$(sed \
-    -e "s/__PPPOE_INTERFACE__/$pppoe_interface/g" \
-    -e "s/__PPPOE_USERNAME__/$pppoe_username/g" \
-    -e "s|__PPPOE_DEFAULT_ROUTE__|$pppoe_default_route_line|g" \
-    "$template_file")
-EOF
+        if pppoe_render_peer_template "$template_file" "$pppoe_output_file" "$pppoe_interface" "$pppoe_username" "$pppoe_default_route_line"
         then
             install_mark_changed "PPPoE peer file"
         elif [[ $? -eq 1 ]]; then
@@ -323,6 +421,11 @@ EOF
             error "Failed to write PPPoE peer file"
             return 1
         fi
+    fi
+
+    if [[ ! -s "$pppoe_output_file" ]]; then
+        error "Generated PPPoE peer file is empty or missing: $pppoe_output_file"
+        return 1
     fi
 
     mkdir -p "$(dirname "$pppoe_chap_secrets_file")"

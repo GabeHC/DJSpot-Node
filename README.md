@@ -161,7 +161,11 @@ Optional interface selection:
 - `PPPOE_INTERFACE=eth0|wlan0`
 - The value can be a single interface or a `|`-separated preference list.
 - If `PPPOE_INTERFACE` is set, DJSpot uses the first interface in the list that exists.
-- If `PPPOE_INTERFACE` is not set, DJSpot auto-detects and prefers Ethernet first, then Wi-Fi.
+- If `PPPOE_INTERFACE` is not set, DJSpot auto-detects in this order:
+	- current default-route interface
+	- Ethernet interface with carrier
+	- Wi-Fi interface with carrier
+	- first available non-loopback interface
 
 Routing behavior:
 
