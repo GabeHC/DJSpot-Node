@@ -255,7 +255,7 @@ pppoe_install() {
                         pppoe_interface="$iface"
                         break
                     fi
-                fi
+                done
             fi
         fi
 
